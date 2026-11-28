@@ -7,7 +7,7 @@
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.4.0
+// @version     1.4.1
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -28,7 +28,7 @@
         '.tmd-action-wrapper { display: flex; align-items: center; flex-shrink: 0; margin-inline-start: 4px; }' +
         '.tmd-action-item { display: inline-flex; align-items: center; justify-content: center; ' +
             'width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; ' +
-            'background: transparent; color: inherit; cursor: pointer; }' +
+            'background: transparent; color: var(--x-fg-secondary, #536471); cursor: pointer; }' +
         '.tmd-action-wrapper--compact .tmd-action-item { height: 24px; }' +
         '.tmd-action-item:hover, .tmd-action-item:focus-visible { ' +
             'background: rgba(29, 155, 240, 0.1); color: rgb(29, 155, 240); }' +
