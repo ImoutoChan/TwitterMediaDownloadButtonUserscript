@@ -7,7 +7,7 @@
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.4.1
+// @version     1.5.0
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -21,11 +21,14 @@
     const postLinkSelector = 'a[href*="/status/"]';
     const newActionSelector = '[data-engagement-action="reply"], [data-engagement-action="share"]';
     const legacyActionSelector = '[data-testid="reply"], [data-testid="retweet"], [data-testid="like"], [data-testid="unlike"]';
-    const downloadSelector = '.tmd-action-wrapper';
+    const actionsSelector = '.tmd-action-wrapper';
+    const downloadIcon = 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z';
+    const copyIcon = 'M16 1H4a2 2 0 0 0-2 2v14h2V3h12zM20 5H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h12z';
+    const copiedIcon = 'm9 16-4-4-1.4 1.4L9 18.8 20.4 7.4 19 6z';
     const requestTimeout = 15000;
 
     GM_addStyle(
-        '.tmd-action-wrapper { display: flex; align-items: center; flex-shrink: 0; margin-inline-start: 4px; }' +
+        '.tmd-action-wrapper { display: flex; align-items: center; flex-shrink: 0; gap: 4px; margin-inline-start: 4px; }' +
         '.tmd-action-item { display: inline-flex; align-items: center; justify-content: center; ' +
             'width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; ' +
             'background: transparent; color: var(--x-fg-secondary, #536471); cursor: pointer; }' +
@@ -241,50 +244,114 @@
         if (failure) throw failure;
     }
 
-    function updateButton(post) {
-        if (!post.isConnected) return;
-        const actionBar = findActionBar(post);
-        if (!actionBar) return;
-        const existing = actionBar.querySelector(':scope > ' + downloadSelector);
-        if (!collectMedia(post).length) {
-            existing?.remove();
-            return;
+    async function toPng(image) {
+        if (image.type === 'image/png') return image;
+
+        const bitmap = await createImageBitmap(image);
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            canvas.getContext('2d').drawImage(bitmap, 0, 0);
+            return await new Promise((resolve, reject) => {
+                canvas.toBlob(png => {
+                    if (png) resolve(png);
+                    else reject(new Error('Could not encode the image as PNG'));
+                }, 'image/png');
+            });
+        } finally {
+            bitmap.close();
         }
-        if (existing) return;
+    }
 
-        const wrapper = document.createElement('div');
-        wrapper.className = 'tmd-action-wrapper';
-        if (actionBar.querySelector(newActionSelector)) wrapper.classList.add('tmd-action-wrapper--compact');
+    async function copyPostImage(post) {
+        const image = collectMedia(post).find(item => item.images.length)?.images[0];
+        if (!image) throw new Error('No image in this post');
+        if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') {
+            throw new Error('Image clipboard is unavailable in this browser');
+        }
 
+        // Start writing while the click is still active. The image data can arrive later.
+        const png = request(image.url, 'blob').then(response => toPng(response.response));
+        const item = new ClipboardItem({ 'image/png': png });
+        await Promise.all([navigator.clipboard.write([item]), png]);
+    }
+
+    function createAction(label, iconPath, run, successIcon) {
         const button = document.createElement('button');
         button.className = 'tmd-action-item';
         button.type = 'button';
-        button.title = 'Download media';
-        button.setAttribute('aria-label', 'Download media');
+        button.title = label;
+        button.setAttribute('aria-label', label);
 
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('viewBox', '0 0 24 24');
         svg.setAttribute('aria-hidden', 'true');
         const icon = document.createElementNS(svg.namespaceURI, 'path');
-        icon.setAttribute('d', 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z');
+        icon.setAttribute('d', iconPath);
         svg.append(icon);
         button.append(svg);
+
+        let resetIcon;
         button.addEventListener('click', async event => {
             event.preventDefault();
             event.stopPropagation();
             button.disabled = true;
             try {
-                await downloadPost(post);
+                await run();
+                if (successIcon) {
+                    clearTimeout(resetIcon);
+                    icon.setAttribute('d', successIcon);
+                    resetIcon = setTimeout(() => icon.setAttribute('d', iconPath), 1500);
+                }
             } catch (error) {
-                console.error('[TMD] Download failed:', error);
-                alert('Media download failed: ' + error.message);
+                console.error('[TMD] ' + label + ' failed:', error);
+                alert(label + ' failed: ' + error.message);
             } finally {
                 button.disabled = false;
             }
         });
+        return button;
+    }
 
-        wrapper.append(button);
-        actionBar.append(wrapper);
+    function updateActions(post) {
+        if (!post.isConnected) return;
+        const actionBar = findActionBar(post);
+        if (!actionBar) return;
+
+        let actions = actionBar.querySelector(':scope > ' + actionsSelector);
+        const media = collectMedia(post);
+        if (!media.length) {
+            actions?.remove();
+            return;
+        }
+
+        if (!actions) {
+            actions = document.createElement('div');
+            actions.className = 'tmd-action-wrapper';
+            if (actionBar.querySelector(newActionSelector)) actions.classList.add('tmd-action-wrapper--compact');
+            actions.append(createAction('Download media', downloadIcon, () => downloadPost(post)));
+            actionBar.append(actions);
+        }
+
+        let copy = actions.querySelector('.tmd-copy-item');
+        const imageCount = media.reduce((count, item) => count + item.images.length, 0);
+        if (!imageCount) {
+            copy?.remove();
+            return;
+        }
+
+        if (!copy) {
+            copy = createAction('Copy image', copyIcon, () => copyPostImage(post), copiedIcon);
+            copy.classList.add('tmd-copy-item');
+            actions.append(copy);
+        }
+
+        const label = imageCount > 1 ? 'Copy first image' : 'Copy image';
+        if (copy.title !== label) {
+            copy.title = label;
+            copy.setAttribute('aria-label', label);
+        }
     }
 
     function observePosts() {
@@ -300,7 +367,7 @@
                     node.querySelectorAll('article').forEach(post => posts.add(post));
                 }
             }
-            posts.forEach(updateButton);
+            posts.forEach(updateActions);
         });
 
         observer.observe(document.body, {
@@ -309,7 +376,7 @@
             attributes: true,
             attributeFilter: ['src', 'srcset', 'href', 'data-href', 'poster', 'data-engagement-action', 'data-testid'],
         });
-        document.querySelectorAll('article').forEach(updateButton);
+        document.querySelectorAll('article').forEach(updateActions);
     }
 
     if (document.readyState === 'loading') {
