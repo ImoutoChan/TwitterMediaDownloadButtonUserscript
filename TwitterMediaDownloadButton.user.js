@@ -4,10 +4,12 @@
 // @match       *://x.com/*
 // @grant       GM_addStyle
 // @grant       GM_xmlhttpRequest
+// @grant       GM_download
+// @grant       GM_info
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.5.0
+// @version     1.5.1
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -26,6 +28,7 @@
     const copyIcon = 'M16 1H4a2 2 0 0 0-2 2v14h2V3h12zM20 5H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h12z';
     const copiedIcon = 'm9 16-4-4-1.4 1.4L9 18.8 20.4 7.4 19 6z';
     const requestTimeout = 15000;
+    const videoIdleTimeout = 60000;
 
     GM_addStyle(
         '.tmd-action-wrapper { display: flex; align-items: center; flex-shrink: 0; gap: 4px; margin-inline-start: 4px; }' +
@@ -36,7 +39,15 @@
         '.tmd-action-item:hover, .tmd-action-item:focus-visible { ' +
             'background: rgba(29, 155, 240, 0.1); color: rgb(29, 155, 240); }' +
         '.tmd-action-item:disabled { opacity: 0.5; cursor: progress; }' +
-        '.tmd-action-item svg { width: 19px; height: 19px; fill: currentColor; }'
+        '.tmd-action-item svg { width: 19px; height: 19px; fill: currentColor; }' +
+        '.tmd-action-item[aria-busy="true"] { opacity: 1; }' +
+        '.tmd-action-item[aria-busy="true"] svg { display: none; }' +
+        '.tmd-action-item[aria-busy="true"]::after { content: ""; box-sizing: border-box; ' +
+            'width: 19px; height: 19px; border: 2px solid currentColor; ' +
+            'border-inline-end-color: transparent; border-radius: 50%; }' +
+        '@media (prefers-reduced-motion: no-preference) { ' +
+            '.tmd-action-item[aria-busy="true"]::after { animation: tmd-spin 0.8s linear infinite; } }' +
+        '@keyframes tmd-spin { to { transform: rotate(360deg); } }'
     );
 
     function ownElements(post, selector) {
@@ -136,14 +147,33 @@
             .map(scanMedia).filter(Boolean);
     }
 
-    function request(url, responseType) {
+    function request(url, responseType, idleTimeout = 0) {
+        let idleTimer;
         return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
+            let transfer;
+            let bytesReceived = 0;
+            function resetIdleTimer() {
+                clearTimeout(idleTimer);
+                idleTimer = setTimeout(() => {
+                    reject(new Error('Video download stalled'));
+                    transfer?.abort();
+                }, idleTimeout);
+            }
+
+            // Large videos can take much longer than a metadata request while still making progress.
+            if (idleTimeout) resetIdleTimer();
+            transfer = GM_xmlhttpRequest({
                 method: 'GET',
                 url,
                 responseType,
                 anonymous: true,
-                timeout: requestTimeout,
+                timeout: idleTimeout ? 0 : requestTimeout,
+                onprogress: idleTimeout ? ({ loaded }) => {
+                    if (loaded > bytesReceived) {
+                        bytesReceived = loaded;
+                        resetIdleTimer();
+                    }
+                } : undefined,
                 onload(response) {
                     if (response.status >= 200 && response.status < 300) resolve(response);
                     else reject(new Error('HTTP ' + response.status));
@@ -152,7 +182,7 @@
                 ontimeout: () => reject(new Error('Request timed out')),
                 onabort: () => reject(new Error('Request aborted')),
             });
-        });
+        }).finally(() => clearTimeout(idleTimer));
     }
 
     function bestMp4Urls(media = []) {
@@ -210,8 +240,34 @@
         return Array.from(videos.values());
     }
 
+    async function downloadVideo(url, filename) {
+        const mode = typeof GM_info === 'undefined' ? undefined : GM_info.downloadMode;
+        if (typeof GM_download !== 'function' || (mode && mode !== 'browser')) return false;
+
+        // Let the browser write the MP4 to disk without buffering the entire file in the script.
+        return new Promise((resolve, reject) => {
+            GM_download({
+                url,
+                name: filename,
+                anonymous: true,
+                onload: () => resolve(true),
+                onerror({ error, details } = {}) {
+                    if (['not_enabled', 'not_permitted', 'not_supported', 'not_whitelisted'].includes(error)) {
+                        resolve(false);
+                    } else {
+                        reject(new Error(typeof details === 'string' ? details : (error || 'Video download failed')));
+                    }
+                },
+                ontimeout: () => reject(new Error('Video download timed out')),
+            });
+        });
+    }
+
     async function downloadFile(url, filename) {
-        const response = await request(url, 'blob');
+        const video = isMp4(url);
+        if (video && await downloadVideo(url, filename)) return;
+
+        const response = await request(url, 'blob', video ? videoIdleTimeout : 0);
         const blobUrl = URL.createObjectURL(response.response);
         const link = document.createElement('a');
         link.href = blobUrl;
@@ -277,7 +333,7 @@
         await Promise.all([navigator.clipboard.write([item]), png]);
     }
 
-    function createAction(label, iconPath, run, successIcon) {
+    function createAction(label, iconPath, run, { successIcon, busyLabel } = {}) {
         const button = document.createElement('button');
         button.className = 'tmd-action-item';
         button.type = 'button';
@@ -297,6 +353,11 @@
             event.preventDefault();
             event.stopPropagation();
             button.disabled = true;
+            if (busyLabel) {
+                button.setAttribute('aria-busy', 'true');
+                button.setAttribute('aria-label', busyLabel);
+                button.title = busyLabel;
+            }
             try {
                 await run();
                 if (successIcon) {
@@ -308,6 +369,11 @@
                 console.error('[TMD] ' + label + ' failed:', error);
                 alert(label + ' failed: ' + error.message);
             } finally {
+                if (busyLabel) {
+                    button.removeAttribute('aria-busy');
+                    button.setAttribute('aria-label', label);
+                    button.title = label;
+                }
                 button.disabled = false;
             }
         });
@@ -330,7 +396,9 @@
             actions = document.createElement('div');
             actions.className = 'tmd-action-wrapper';
             if (actionBar.querySelector(newActionSelector)) actions.classList.add('tmd-action-wrapper--compact');
-            actions.append(createAction('Download media', downloadIcon, () => downloadPost(post)));
+            actions.append(createAction('Download media', downloadIcon, () => downloadPost(post), {
+                busyLabel: 'Downloading media',
+            }));
             actionBar.append(actions);
         }
 
@@ -342,7 +410,7 @@
         }
 
         if (!copy) {
-            copy = createAction('Copy image', copyIcon, () => copyPostImage(post), copiedIcon);
+            copy = createAction('Copy image', copyIcon, () => copyPostImage(post), { successIcon: copiedIcon });
             copy.classList.add('tmd-copy-item');
             actions.append(copy);
         }
