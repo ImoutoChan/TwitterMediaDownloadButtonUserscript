@@ -9,7 +9,7 @@
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.5.1
+// @version     1.5.2
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -205,9 +205,11 @@
         const response = await fetch(info.path, { signal: AbortSignal.timeout(requestTimeout) });
         if (!response.ok) throw new Error('Post page returned HTTP ' + response.status);
         const html = await response.text();
-        for (const [, script] of html.matchAll(/<script\b[^>]*\bdata-tsr-stream-part\b[^>]*>([\s\S]*?)<\/script>/g)) {
+        // Later stream chunks can arrive in plain script tags without data-tsr-stream-part.
+        for (const [, script] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+            if (!script.includes('tweet_result_by_rest_id')) continue;
             // The streamed payload holds JSON inside a string. Parse it without evaluating the script.
-            for (const [, encoded] of script.matchAll(/\bkind:"Result\.Ok",value:("(?:[^"\\]|\\.)*")/g)) {
+            for (const [, encoded] of script.matchAll(/\bkind:\s*(?:0|"Result\.Ok"),\s*value:\s*("(?:[^"\\]|\\.)*")/g)) {
                 try {
                     const result = JSON.parse(JSON.parse(encoded)).data?.tweet_result_by_rest_id?.result;
                     const post = result?.tweet || result;
