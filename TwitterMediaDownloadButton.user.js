@@ -6,10 +6,12 @@
 // @grant       GM_xmlhttpRequest
 // @grant       GM_download
 // @grant       GM_info
+// @grant       unsafeWindow
+// @run-at      document-start
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.5.2
+// @version     1.5.3
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -30,7 +32,10 @@
     const requestTimeout = 15000;
     const videoIdleTimeout = 60000;
 
-    GM_addStyle(
+    const videoCache = new Map();
+    observeGraphql();
+
+    const styles =
         '.tmd-action-wrapper { display: flex; align-items: center; flex-shrink: 0; gap: 4px; margin-inline-start: 4px; }' +
         '.tmd-action-item { display: inline-flex; align-items: center; justify-content: center; ' +
             'width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; ' +
@@ -47,8 +52,7 @@
             'border-inline-end-color: transparent; border-radius: 50%; }' +
         '@media (prefers-reduced-motion: no-preference) { ' +
             '.tmd-action-item[aria-busy="true"]::after { animation: tmd-spin 0.8s linear infinite; } }' +
-        '@keyframes tmd-spin { to { transform: rotate(360deg); } }'
-    );
+        '@keyframes tmd-spin { to { transform: rotate(360deg); } }';
 
     function ownElements(post, selector) {
         return Array.from(post.querySelectorAll(selector)).filter(element => element.closest('article') === post);
@@ -192,6 +196,62 @@
             .filter(Boolean);
     }
 
+    // The signed-in client can load tweets exclusively via XHR and play blob URLs.
+    function cacheTweetVideos(data) {
+        const pending = [data];
+        while (pending.length) {
+            const item = pending.pop();
+            if (!item || typeof item !== 'object') continue;
+            const media = item.legacy?.extended_entities?.media ?? item.media_entities2;
+            if (typeof item.rest_id === 'string' && Array.isArray(media)) {
+                const urls = bestMp4Urls(media);
+                if (urls.length) {
+                    videoCache.delete(item.rest_id);
+                    videoCache.set(item.rest_id, urls);
+                    if (videoCache.size > 500) videoCache.delete(videoCache.keys().next().value);
+                }
+            }
+            // Quoted tweets and replies have their own rest_id.
+            for (const child of Object.values(item)) {
+                if (child && typeof child === 'object') pending.push(child);
+            }
+        }
+    }
+
+    function readGraphqlResponse() {
+        try {
+            if (this.status !== 200 || !/^https:\/\/(?:api\.)?(?:x|twitter)\.com\/(?:i\/api\/)?graphql\//.test(this.responseURL)) return;
+            if (this.responseType === 'json') {
+                cacheTweetVideos(this.response?.data);
+            } else if (!this.responseType || this.responseType === 'text') {
+                const text = this.responseText;
+                if (text.includes('video_info')) cacheTweetVideos(JSON.parse(text).data);
+            }
+        } catch (error) {
+            console.debug('[TMD] Could not read GraphQL video metadata:', error);
+        }
+    }
+
+    function observeGraphql() {
+        try {
+            const prototype = unsafeWindow.XMLHttpRequest.prototype;
+            const send = prototype.send;
+            function sendAndObserve(...args) {
+                try {
+                    EventTarget.prototype.addEventListener.call(this, 'loadend', readGraphqlResponse, { once: true });
+                } catch (error) {
+                    console.debug('[TMD] Could not observe request:', error);
+                }
+                return Reflect.apply(send, this, args);
+            }
+            // Firefox requires exporting sandbox functions into the page compartment.
+            prototype.send = typeof exportFunction === 'function'
+                ? exportFunction(sendAndObserve, unsafeWindow) : sendAndObserve;
+        } catch (error) {
+            console.debug('[TMD] Could not observe X requests:', error);
+        }
+    }
+
     async function getEmbeddedVideoUrls(id) {
         const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/[.0]/g, '');
         const query = new URLSearchParams({ id, lang: 'en', token });
@@ -226,9 +286,10 @@
     }
 
     async function resolveVideos(media) {
-        if (!media.needsVideoLookup) return media.directVideos;
+        const cached = videoCache.get(media.info.id);
+        if (!cached && !media.needsVideoLookup) return media.directVideos;
 
-        const embedded = await getEmbeddedVideoUrls(media.info.id).catch(() => []);
+        const embedded = cached || await getEmbeddedVideoUrls(media.info.id).catch(() => []);
         const resolved = embedded.length ? embedded : await getPageVideoUrls(media.info).catch(() => []);
         if (!resolved.length && !media.directVideos.length) throw new Error('X did not provide a downloadable MP4');
 
@@ -425,6 +486,7 @@
     }
 
     function observePosts() {
+        GM_addStyle(styles);
         const observer = new MutationObserver(mutations => {
             const posts = new Set();
             for (const mutation of mutations) {
