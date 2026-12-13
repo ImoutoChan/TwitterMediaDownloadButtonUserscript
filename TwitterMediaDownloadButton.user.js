@@ -11,7 +11,7 @@
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.5.3
+// @version     1.5.4
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -134,7 +134,9 @@
 
     function scanMedia(post) {
         const images = getPhotoFiles(post);
-        const videos = ownElements(post, 'video').map(video =>
+        const players = ownElements(post, 'video');
+        const posters = players.map(video => video.poster).filter(Boolean);
+        const videos = players.map(video =>
             [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source'), source => source.src)].find(isMp4)
         );
         const videoLinks = new Set(ownElements(post, 'a[href*="/video/"]').map(link => link.pathname));
@@ -142,7 +144,7 @@
         const directVideos = videos.filter(Boolean);
         if (!images.length && !directVideos.length && !needsVideoLookup) return null;
         const info = getPostInfo(post);
-        return info && { info, images, directVideos, needsVideoLookup };
+        return info && { info, images, directVideos, needsVideoLookup, posters };
     }
 
     function collectMedia(post) {
@@ -203,11 +205,20 @@
             const item = pending.pop();
             if (!item || typeof item !== 'object') continue;
             const media = item.legacy?.extended_entities?.media ?? item.media_entities2;
-            if (typeof item.rest_id === 'string' && Array.isArray(media)) {
-                const urls = bestMp4Urls(media);
-                if (urls.length) {
+            if (typeof item.rest_id === 'string') {
+                const repost = item.legacy?.retweeted_status_result?.result ?? item.retweeted_status_result?.result;
+                const quote = item.quoted_status_result?.result;
+                const repostId = (repost?.tweet ?? repost)?.rest_id ?? item.legacy?.retweeted_status_id_str;
+                const quoteId = (quote?.tweet ?? quote)?.rest_id ?? item.legacy?.quoted_status_id_str;
+                const urls = Array.isArray(media) ? bestMp4Urls(media) : [];
+                if (urls.length || repostId || quoteId) {
+                    const previous = videoCache.get(item.rest_id);
                     videoCache.delete(item.rest_id);
-                    videoCache.set(item.rest_id, urls);
+                    videoCache.set(item.rest_id, {
+                        urls: urls.length ? urls : previous?.urls ?? [],
+                        repostId: repostId ?? previous?.repostId,
+                        quoteId: quoteId ?? previous?.quoteId,
+                    });
                     if (videoCache.size > 500) videoCache.delete(videoCache.keys().next().value);
                 }
             }
@@ -285,11 +296,30 @@
         return [];
     }
 
-    async function resolveVideos(media) {
-        const cached = videoCache.get(media.info.id);
-        if (!cached && !media.needsVideoLookup) return media.directVideos;
+    function cachedVideoUrls(media) {
+        const entry = videoCache.get(media.info.id);
+        if (!entry) return [];
+        const original = videoCache.get(entry.repostId) ?? entry;
+        const urls = original.urls.length ? original.urls : entry.urls;
+        if (!media.needsVideoLookup) return urls;
 
-        const embedded = cached || await getEmbeddedVideoUrls(media.info.id).catch(() => []);
+        // X sometimes renders a quote's player inside the outer article without a permalink.
+        const quoted = videoCache.get(original.quoteId)?.urls ?? [];
+        if (!urls.length) return quoted;
+        if (!quoted.length) return urls;
+
+        // When both posts contain video, include only quoted clips shown in this article.
+        const keys = new Set(media.posters.map(url =>
+            url.match(/\/(amplify_video|ext_tw_video)_thumb\/(\d+)\//)?.slice(1).join('/')
+        ).filter(Boolean));
+        return urls.concat(quoted.filter(url => keys.has(new URL(url).pathname.split('/').slice(1, 3).join('/'))));
+    }
+
+    async function resolveVideos(media) {
+        const cached = cachedVideoUrls(media);
+        if (!cached.length && !media.needsVideoLookup) return media.directVideos;
+
+        const embedded = cached.length ? cached : await getEmbeddedVideoUrls(media.info.id).catch(() => []);
         const resolved = embedded.length ? embedded : await getPageVideoUrls(media.info).catch(() => []);
         if (!resolved.length && !media.directVideos.length) throw new Error('X did not provide a downloadable MP4');
 
