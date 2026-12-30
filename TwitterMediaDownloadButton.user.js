@@ -11,7 +11,7 @@
 // @connect     pbs.twimg.com
 // @connect     video.twimg.com
 // @connect     cdn.syndication.twimg.com
-// @version     1.5.4
+// @version     1.5.5
 // @author      ImoutoChan
 // @description Downloads media (videos/images) from Twitter
 // @homepageURL https://github.com/ImoutoChan/TwitterMediaDownloadButtonUserscript
@@ -271,29 +271,42 @@
         return post.id_str === id ? bestMp4Urls(post.mediaDetails) : [];
     }
 
-    async function getPageVideoUrls(info) {
+    async function getPageVideoUrls(media) {
+        const { info } = media;
         // When embeds omit a video, use the data X returns for the post in this session.
         const response = await fetch(info.path, { signal: AbortSignal.timeout(requestTimeout) });
         if (!response.ok) throw new Error('Post page returned HTTP ' + response.status);
         const html = await response.text();
-        // Later stream chunks can arrive in plain script tags without data-tsr-stream-part.
-        for (const [, script] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+        cachePageVideos(html);
+        return cachedVideoUrls(media);
+    }
+
+    function cachePageVideos(html) {
+        for (const [, attributes, script] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+            if (/\bdata-graphql-request-stream\b/i.test(attributes)) {
+                // X sends batches of requests and results as plain JSON, sometimes in separate tags.
+                try {
+                    const batch = JSON.parse(script);
+                    for (const message of batch) {
+                        const data = message?.result?.value?.data;
+                        if (data) cacheTweetVideos(data);
+                    }
+                } catch (error) {
+                    console.debug('[TMD] Could not parse a GraphQL stream batch:', error);
+                }
+                continue;
+            }
+
+            // Older pages embed JSON in a quoted JS string. Never execute the page scripts.
             if (!script.includes('tweet_result_by_rest_id')) continue;
-            // The streamed payload holds JSON inside a string. Parse it without evaluating the script.
             for (const [, encoded] of script.matchAll(/\bkind:\s*(?:0|"Result\.Ok"),\s*value:\s*("(?:[^"\\]|\\.)*")/g)) {
                 try {
-                    const result = JSON.parse(JSON.parse(encoded)).data?.tweet_result_by_rest_id?.result;
-                    const post = result?.tweet || result;
-                    if (post?.rest_id === info.id) {
-                        const urls = bestMp4Urls(post.media_entities2);
-                        if (urls.length) return urls;
-                    }
+                    cacheTweetVideos(JSON.parse(JSON.parse(encoded)).data);
                 } catch (error) {
                     console.debug('[TMD] Could not parse a post data payload:', error);
                 }
             }
         }
-        return [];
     }
 
     function cachedVideoUrls(media) {
@@ -320,7 +333,7 @@
         if (!cached.length && !media.needsVideoLookup) return media.directVideos;
 
         const embedded = cached.length ? cached : await getEmbeddedVideoUrls(media.info.id).catch(() => []);
-        const resolved = embedded.length ? embedded : await getPageVideoUrls(media.info).catch(() => []);
+        const resolved = embedded.length ? embedded : await getPageVideoUrls(media).catch(() => []);
         if (!resolved.length && !media.directVideos.length) throw new Error('X did not provide a downloadable MP4');
 
         // The same video can appear both in the player and in the metadata at another bitrate.
